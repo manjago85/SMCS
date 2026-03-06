@@ -1,22 +1,38 @@
-qp3_fun <- function(initparticles){
+qp3_fun <- function(optimum_init_parameters, nparticles = 2^10,ess_criterion = 0.5,nmoves = 3){
 	
 	starttime <- Sys.time()
 	
+	# Initial Parameters assignation
+	dimension <- optimum_init_parameters$theta_n
+	mu_0 <- optimum_init_parameters$mu_0
+	Sigma_0 <- optimum_init_parameters$Sigma_0
+	c <- optimum_init_parameters$c
+	Sigma_0_c <- c * Sigma_0
+	
+  # Other parameters assignation 
+	stepsize <- 1 * dimension^{-1/4}
+	nleapfrog <- ceiling(1/stepsize)
+	
+	# Initial particles generation
+	initparticles <- t(rmnorm(nparticles, 
+														mean = mu_0, 
+														sigma = Sigma_0_c))
+	
 	# Create particles structure
 	particles <- list()
-	particles$n <- smctuning$nparticles          # Number of particles (N)
-	particles$x <- initparticles                  # Initial particle positions (d x N matrix)
-	particles$d <- dim(particles$x)[1]            # Dimension of state space
-	particles$init <- pi_0(particles$x)       # Evaluate initial distribution π₀ at particles
-	particles$target <- pi_target(particles$x)   # Evaluate target distribution π at particles
+	particles$n <- nparticles                          # Number of particles (N)
+	particles$x <- initparticles                       # Initial particle positions (d x N matrix)
+	particles$d <- dim(particles$x)[1]                 # Dimension of state space
+	particles$init <- pi_0(particles$x,mu_0,Sigma_0_c) # Evaluate initial distribution pi_{0} at particles
+	particles$target <- pi_target(particles$x)         # Evaluate target distribution pi at particles
 	
 	# Helper vectors/matrices
 	zerod <- rep(0, particles$d)                  # Zero vector (not used in this excerpt)
 	Id <- diag(1, particles$d, particles$d)       # Identity matrix (not used in this excerpt)
 	
 	# Initialize inverse temperature
-	lambda_current <- 0                           # Start at λ = 0 (initial distribution)
-	lambdas <- c(lambda_current)                  # Store sequence of λ values
+	lambda_current <- 0                           # Start at lambda = 0 (initial distribution)
+	lambdas <- c(lambda_current)                  # Store sequence of lambda values
 	
 	# Storage for results
 	log_ratio_normconst <- c()                    # Log of Z_t/Z_{t-1} at each step
@@ -32,10 +48,10 @@ qp3_fun <- function(initparticles){
 	ahistory <- list()                            # Store ancestor indices
 	ahistory[[istep]] <- 1:particles$n            # Initially, each particle is its own ancestor
 	
-	infos_mcmc <- list()                          # Store MCMC diagnostics (acceptance rates, etc.)
+	infos_mcmc <- list()                          # Store MCMC diagnostics
 	
 	# ============================================================================
-	# MAIN SMCS LOOP: Continue until λ = 1 (reached target distribution)
+	# MAIN SMCS LOOP: Continue until lambda = 1 (reached target distribution)
 	# ============================================================================
 	
 	while (lambda_current < 1) {
@@ -44,31 +60,33 @@ qp3_fun <- function(initparticles){
 		# STEP 1: ADAPTIVELY DETERMINE NEXT LAMBDA using ESS criterion
 		# ==========================================================================
 		
-		# Define function to compute ESS for a given λ increment
+		ess.critical.value <- ess_criterion * nparticles
+		
+		# Define function to compute ESS for a given lambda increment
 		ess_deltalambda <- function(lambda) {
-			# Compute log importance weights for jumping from λ_current to λ
-			# Weight = γ_λ(x) / γ_{λ_current}(x) = [π(x)/π₀(x)]^{λ - λ_current}
-			logw <- (lambda - lambda_current) * (particles$target$logpdf - 
-																					 	particles$init$logpdf)
+			# Compute log importance weights for jumping from lambda_current to lambda
+			# Weight = gamma_lambda(x) / gamma_{lambda_current}(x) = [pi(x)/pi_{0}(x)]^{lambda - lambda_current}
+			logw <- (lambda - lambda_current) * (particles$target$logpdf - particles$init$logpdf)
 			logw[is.na(logw)] <- -Inf  # Handle numerical issues
 			
 			# Compute ESS = 1 / sum(w_i^2) where w_i are normalized weights
 			return(1/sum(smcsamplers::normalize_weight(logw)$nw^2))
 		}
 		
-		# Check if we can jump all the way to λ = 1
-		if (ess_deltalambda(1) > smctuning$ess_criterion * smctuning$nparticles) {
+		
+		# Check if we can jump all the way to lambda = 1
+		if (ess_deltalambda(1) > ess.critical.value) {
 			lambda_next <- 1  # If ESS is high enough, go to target
 		} else {
-			# Otherwise, search for λ_next such that ESS = threshold * N
+			# Otherwise, search for lambda_next such that ESS = threshold * N
 			search_results <- smcsamplers::search_lambda(lambda_current, 
 																									 ess_deltalambda, 
-																									 smctuning$ess_criterion * smctuning$nparticles)
+																									 ess.critical.value)
 			lambda_next <- search_results$x
 		}
 		
 		# ==========================================================================
-		# STEP 2: COMPUTE IMPORTANCE WEIGHTS for λ_current → λ_next
+		# STEP 2: COMPUTE IMPORTANCE WEIGHTS for lambda_current → lambda_next
 		# ==========================================================================
 		
 		# Log importance weights
@@ -82,34 +100,19 @@ qp3_fun <- function(initparticles){
 		# nweights$avew contains log(mean(unnormalized weights)) = log(Z_t / Z_{t-1})
 		
 		# ==========================================================================
-		# STEP 3: COMPUTE STATISTICS FROM WEIGHTED PARTICLES (BEFORE RESAMPLING!)
+		# STEP 3: COMPUTE STATISTICS FROM WEIGHTED PARTICLES
 		# ==========================================================================
-		# KEY POINT: Compute variances from WEIGHTED particles BEFORE resampling
-		# This is what causes BIAS in the adaptive version!
-		
+		# Compute variances from weighted particles before resampling
+
 		# Weighted mean of each dimension
-		# estimated_means <- as.numeric(particles$x %*% nweights$nw)
-		
-		# Weighted covariance of each dimension
-		# estimated_covariance <- matrix(0, particles$d, particles$d)
-		# for (i in 1:particles$n) {
-		# 	deviation <- particles$x[, i] - estimated_means
-		# 	estimated_covariance <- estimated_covariance + 
-		# 		nweights$nw[i] * (deviation %*% t(deviation))
-		# }
-		
-		
-		# For HMC: mass matrix = inverse of variance (diagonal only)
-		# mass_matrix <- solve(estimated_covariance)
-		# mass_chol <- chol(mass_matrix)  # Cholesky decomposition (sqrt for diagonal)
-		
 		estimated_means <- sapply(1:particles$d, function(component) sum(particles$x[component, 
 		] * nweights$nw))
+		# Weighted covariance of each dimension
 		estimated_variances <- sapply(1:particles$d, function(component) sum((particles$x[component, 
 		] - estimated_means[component])^2 * nweights$nw))
+		# For HMC: mass matrix = inverse of variance (diagonal only)
 		mass_matrix <- 1/estimated_variances
 		mass_chol <- sqrt(mass_matrix)
-		
 		
 		# ==========================================================================
 		# STEP 4: STORE DIAGNOSTICS
@@ -123,8 +126,8 @@ qp3_fun <- function(initparticles){
 		# ==========================================================================
 		# IMPORTANT: This happens AFTER weighting but BEFORE MCMC moves
 		
-		ancestors <- sample(x = 1:smctuning$nparticles, 
-												size = smctuning$nparticles, 
+		ancestors <- sample(x = 1:nparticles, 
+												size = nparticles, 
 												prob = nweights$nw, 
 												replace = TRUE)
 		
@@ -142,14 +145,13 @@ qp3_fun <- function(initparticles){
 		# STEP 6: MCMC MOVES (HMC with adapted mass matrix)
 		# ==========================================================================
 		# KEY: The mass matrix was computed from weighted particles BEFORE resampling
-		# This creates dependence between particles and causes BIAS in Z estimate!
 		
 		info <- list()
 		
 		# Perform nmoves HMC iterations
-		for (imove in 1:smctuning$nmoves) {
+		for (imove in 1:nmoves) {
 			
-			lambda <- lambda_next  # Use the new λ value
+			lambda <- lambda_next  # Use the new lambda value
 			
 			# ------------------------------------------------------------------------
 			# HMC STEP 1: Sample momentum variables
@@ -160,7 +162,7 @@ qp3_fun <- function(initparticles){
 			# ------------------------------------------------------------------------
 			# HMC STEP 2: Compute initial gradients
 			# ------------------------------------------------------------------------
-			# Gradient of log π_λ(x) = (1-λ) log π₀(x) + λ log π(x)
+			# Gradient of log pi_t(x) = (1-lambda) * log pi_{0}(x) + lambda * log pi(x)
 			grads_ <- (1 - lambda) * particles$init$gradlogpdf + 
 				lambda * particles$target$gradlogpdf
 			
@@ -170,27 +172,27 @@ qp3_fun <- function(initparticles){
 			# HMC STEP 3: Leapfrog integration
 			# ------------------------------------------------------------------------
 			# Initial half-step for momentum
-			momenta <- initial_momenta + smctuning$stepsize * grads_/2
+			momenta <- initial_momenta + stepsize * grads_/2
 			
 			# Leapfrog steps
-			for (step in 1:smctuning$nleapfrog) {
+			for (step in 1:nleapfrog) {
 				# Full step for position
-				positions <- positions + smctuning$stepsize * momenta/mass_matrix
+				positions <- positions + stepsize * momenta/mass_matrix
 				
 				# Evaluate densities and gradients at new positions
-				eval_init <- pi_0(positions)
+				eval_init <- pi_0(positions,mu_0 = mu_0, Sigma_0 = Sigma_0_c)
 				eval_target <- pi_target(positions)
 				
 				# Full step for momentum (except on last step)
-				if (step != smctuning$nleapfrog) {
-					momenta <- momenta + smctuning$stepsize * 
+				if (step != nleapfrog) {
+					momenta <- momenta + stepsize * 
 						((1 - lambda) * eval_init$gradlogpdf + 
 						 	lambda * eval_target$gradlogpdf)
 				}
 			}
 			
 			# Final half-step for momentum
-			momenta <- momenta + smctuning$stepsize * 
+			momenta <- momenta + stepsize * 
 				((1 - lambda) * eval_init$gradlogpdf + 
 				 	lambda * eval_target$gradlogpdf)/2
 			
@@ -242,9 +244,9 @@ qp3_fun <- function(initparticles){
 		# STEP 7: UPDATE for next iteration
 		# ==========================================================================
 		
-		lambda_current <- lambda_next        # Update current λ
-		lambdas <- c(lambdas, lambda_current)  # Store λ sequence
-		istep <- istep + 1                   # Increment step counter
+		lambda_current <- lambda_next          # Update current lambda
+		lambdas <- c(lambdas, lambda_current)  # Store lambda sequence
+		istep <- istep + 1                     # Increment step counter
 		
 		# Store particle history
 		xhistory[[istep]] <- particles$x
@@ -267,19 +269,26 @@ qp3_fun <- function(initparticles){
 							roots_history = roots_history))
 }
 
+# ============================================================================
+# Auxiliary functions
+# ============================================================================
+
+# Log density function for optimizer
 f <- function(theta) {
 	pi_t$log_density(theta, propto = FALSE, jacobian = TRUE) * (-1)
 }
 
+# Gradient for the optimizer
 grad_f <- function(theta) {
 	pi_t$log_density_gradient(theta, propto = FALSE, jacobian = TRUE)$gradient * (-1)
 }
 
-pi_0 <- function(x) {
+# Initial distribution log density
+pi_0 <- function(x,mu_0,Sigma_0) {
 	result <- dmnorm(
 		t(x),
 		mean = mu_0,
-		sigma = c * Sigma_0,
+		sigma = Sigma_0,
 		log = TRUE,
 		grad_x = TRUE
 	)
@@ -288,10 +297,12 @@ pi_0 <- function(x) {
 							gradlogpdf = t(result[[2]])))
 }
 
+# Target distribution log density (for one individual vector)
 pi_target_vector <- function(x) {
 	pi_t$log_density_gradient(x, propto = TRUE, jacobian = TRUE)	
 }
 
+# Target distribution log density (for a matrix)
 pi_target <- function(x){
 	n <- ncol(x)
 	d <- nrow(x)
@@ -309,7 +320,7 @@ pi_target <- function(x){
 	return(list(logpdf = logpdf, gradlogpdf = gradlogpdf))
 }
 
-
+# Initial parameter optimizer
 opt_init_par <- function(stan_mod_string,data_string) {
 
 pi_t <<- StanModel$new(
@@ -338,6 +349,7 @@ c <- 2.38^2/theta_n
 return(list(mu_0 = mu_0, Sigma_0 = Sigma_0, theta_n = theta_n, c = c))
 }
 
+# Function to pass from unconstrained space to constrained space
 draws_smcs <- function(x){
 	pi_t$param_constrain(theta = x,
 											 include_tp = FALSE,
