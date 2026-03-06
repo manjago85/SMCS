@@ -32,67 +32,12 @@ source("QP3_Project_fun.R")
 options("cmdstanr_force_recompile" = TRUE)
 setwd("~/Dropbox/QP_Alex")
 
-# map <- spTransform(map,
-# 									 CRS("+proj=longlat +datum=WGS84 +no_defs"))
-# nb <- poly2nb(map)
-# adjacency_matrix <- nb2mat(nb, style = "B", zero.policy = TRUE)
-# B <- as.numeric(apply(adjacency_matrix,1,sum))
-# nbw <- nb2listw(nb, style = "W")
-# Global Moran's I
-
-
-# data("scotland_sf")
-# df <- st_drop_geometry(scotland_sf)
-# # Adjacency matrix
-# neighbors_list <- poly2nb(scotland_sf)
-# A <- nb2mat(neighbors_list, style = "B", zero.policy = TRUE)
-# A <- as.matrix(A)
-# attr(A,"call") <- NULL
-# A
-# x <- as.numeric(df$AFF)
-# O <- as.numeric(df$cases)
-# E <- as.numeric(df$expected)
-
-################################
-# Prepare Data
-################################
-
-# data(pennLC)
-# class(pennLC)
-# head(pennLC$data)
-# head(pennLC$smoking)
-# map <- st_as_sf(pennLC$spatial.polygon)
-# countynames <- sapply(slot(pennLC$spatial.polygon, "polygons"),
-# 											function(x){slot(x, "ID")})
-# map$county <- countynames
-# head(map)
-# 
-# d <- group_by(pennLC$data, county) %>% summarize(Y = sum(cases))
-# head(d)
-# 
-# pennLC$data <- pennLC$data[order(pennLC$data$county,
-# 																 pennLC$data$race, pennLC$data$gender, pennLC$data$age), ]
-# E <- expected(population = pennLC$data$population,
-# 							cases = pennLC$data$cases, n.strata = 16)
-# d$E <- E
-# head(d)
-# d <- dplyr::left_join(d, pennLC$smoking, by = "county")
-# d$SMR <- d$Y/d$E
-# head(d)
-# map <- dplyr::left_join(map, d, by = "county")
-# 
-# nb <- poly2nb(map,queen = TRUE)
-# nbb <- nb2mat(nb,style = "B")
-# nbw <- nb2listw(nb, style = "W")
-# (gmoran <- moran.test(d$Y, nbw,
-# 										 alternative = "greater"))
-
 # Define model and metric names
 n3 <- 10
 model_names  <- c("lmod1", "lmod2", "lmod3")
 metric_names <- c("lsmcs", "lloo", "lbridge", "lwaic")
 
-# Build the master list in one shot
+# Build the master list
 master_list <- setNames(
 	lapply(model_names, function(mod) {
 		setNames(
@@ -115,11 +60,6 @@ proj4string(map) <- "+proj=tmerc +lat_0=49 +lon_0=-2
 source('https://raw.githubusercontent.com/mbjoseph/CARstan/master/data/scotland_lip_cancer.RData')
 W <- A
 
-# Data parameters
- # W <- nbb
- # x <- d$smoking
- # O <- d$Y
-
 scaled_x <- c(scale(x))
 X0 <- model.matrix(~ 1, data = data.frame(scaled_x = scaled_x)) #just intercept
 X1 <- model.matrix(~scaled_x) #intercept and AFF
@@ -135,12 +75,6 @@ mod_nb_file <- 'CAR_poisson_nospatial.stan'
 mod_poisson <- cmdstan_model(mod_poisson_file)
 mod_nb <- cmdstan_model(mod_nb_file)
 
-# SMCS tunning parameters
-smctuning <- list()
-smctuning$nparticles <- 2^10
-smctuning$ess_criterion <- 0.5
-smctuning$nmoves <- 3
-
 ####################################################
 # Model 0 
 ####################################################
@@ -155,22 +89,12 @@ data0 <- list(n = nrow(X),         # number of observations
 data0_file <- "data0.json"
 cmdstanr::write_stan_json(data0, file = data0_file)
 
+# Determine optimun initial parameters
 optimum_init_parameters <- opt_init_par(mod_poisson_file,data0_file)
 
-dimension <- optimum_init_parameters$theta_n
-mu_0 <- optimum_init_parameters$mu_0
-Sigma_0 <- optimum_init_parameters$Sigma_0
-c <- optimum_init_parameters$c
-
-smctuning$stepsize <- 1 * dimension^{-1/4}
-smctuning$nleapfrog <- ceiling(1/smctuning$stepsize)
-
-
-initparticles <- t(rmnorm(smctuning$nparticles,
-													mean = mu_0,
-													sigma = c * Sigma_0))
-smcs0 <- qp3_fun(initparticles)
-
+# SMCS process
+smcs0 <- qp3_fun(optimum_init_parameters)
+# MCMC process
 mod0 <- mod_poisson$sample(
 	data = data0,
 	parallel_chains = nchains,
@@ -187,30 +111,32 @@ marlik_mod0 <- bridge_sampler(mod0)
 # WAIC
 log_lik_df <- mod0$draws("log_lik",format = "df") %>%
 	as.data.frame() %>%
-	select(-c(.chain,.iteration,.draw))
+	select(-constant(.chain,.iteration,.draw))
 dim(log_lik_df)
 waic_mod0 <- waic(as.matrix(log_lik_df))
 
 ################
 # Plots
 ################
-test <- mod0$draws(format = "df")
-mcmcdf <- test[,c(2,3,60,61)]
-test <- apply(smcs0$particles$x,2,draws_smcs)
-test_yrep <- t(test) 
-#test_yrep <- test_yrep[,117:172]
 
-a <- sample(mcmcdf$`beta[2]`,size = 1024,replace = FALSE)
-b <- test_yrep[,2]
+# Fixed parameters
+mod0.draws <- mod0$draws(format = "df")
+mod0.draws <- mod0.draws[,c(2,3,60,61)]
+smcs.draws <- apply(smcs0$particles$x,2,draws_smcs)
+smcs.draws <- t(smcs.draws) 
 
-c <- sample(mcmcdf$alpha,size = 1024,replace = FALSE)
-d <- test_yrep[,60]
+
+a <- sample(mod0.draws$`beta[2]`,size = 1024,replace = FALSE)
+b <- smcs.draws[,2]
+
+c <- sample(mod0.draws$alpha,size = 1024,replace = FALSE)
+d <- smcs.draws[,60]
 
 df <- expand.grid(1:1024,c("SMCS","MCMC"),c("Beta","Alpha"))
 df$Var1 <- c(b,a,d,c)
 names(df) <- c("value","method","parameter")
 
-# Use semi-transparent fill
+
 df1 <- df %>% filter(parameter == "Beta")
 
 mu <- ddply(df1, "method", summarise, grp.mean=mean(value))
@@ -251,10 +177,8 @@ p <- plot_grid(p,legend,labels = NULL,nrow = 1,rel_widths = c(2.5, .5))
 p
 ggsave2(filename = "posteriors.pdf")
 
-
-test <- apply(particles$x,2,draws_smcs)
-test_yrep <- t(test) 
-smcs_draws <- test_yrep[,117:172]
+# Maps
+smcs.draws <- smcs.draws[,117:172]
 
 mean <- apply(smcs_draws,2,mean)
 q5 <- apply(smcs_draws,2,quantile,0.05)
@@ -322,10 +246,6 @@ yreps <- mod0$draws(variables = "y_rep",format = "df") %>%
 	as.data.frame() %>%
 	select(-c(.chain,.iteration,.draw))
 
-alphareps <- mod0$draws(variables = "alpha",format = "df") %>% 
-	as.data.frame() %>%
-	select(-c(.chain,.iteration,.draw))
-
 for(i in 1:n3){
 	print(i)
 
@@ -351,19 +271,9 @@ cmdstanr::write_stan_json(data1, file = data_file)
 
 optimum_init_parameters <- opt_init_par(mod_poisson_file,data_file)
 
-dimension <- optimum_init_parameters$theta_n
-mu_0 <- optimum_init_parameters$mu_0
-Sigma_0 <- optimum_init_parameters$Sigma_0
-c <- optimum_init_parameters$c
-
-smctuning$stepsize <- 1 * dimension^{-1/4}
-smctuning$nleapfrog <- ceiling(1/smctuning$stepsize)
-
-initparticles <- t(rmnorm(smctuning$nparticles, 
-													mean = mu_0, 
-													sigma = c * Sigma_0))
-smcs <- qp3_fun(initparticles)
-
+# SMCS process
+smcs <- qp3_fun(optimum_init_parameters)
+# MCMC process
 mod1 <- mod_poisson$sample(
 	data = data1,
 	parallel_chains = nchains,
@@ -404,20 +314,9 @@ cmdstanr::write_stan_json(data2, file = data_file)
 
 optimum_init_parameters <- opt_init_par(mod_poisson_file,data_file)
 
-dimension <- optimum_init_parameters$theta_n
-mu_0 <- optimum_init_parameters$mu_0
-Sigma_0 <- optimum_init_parameters$Sigma_0
-c <- optimum_init_parameters$c
-
-smctuning$stepsize <- 1 * dimension^{-1/4}
-smctuning$nleapfrog <- ceiling(1/smctuning$stepsize)
-
-
-initparticles <- t(rmnorm(smctuning$nparticles, 
-													mean = mu_0, 
-													sigma = c * Sigma_0))
-smcs <- qp3_fun(initparticles)
-
+# SMCS process
+smcs <- qp3_fun(optimum_init_parameters)
+# MCMC process
 mod2 <- mod_poisson$sample(
 	data = data2,
 	parallel_chains = nchains,
@@ -443,7 +342,7 @@ master_list$lmod2$lwaic[[i]] <- waic_mod
 master_list$lmod2$lsmcs[[i]] <- smcs 
 
 ####################################################
-# Model 3 Negative Binomial including x
+# Model 3 Non Spatial including x
 ####################################################
 X <- X1
 
@@ -459,19 +358,9 @@ cmdstanr::write_stan_json(data3, file = data3_file)
 
 optimum_init_parameters <- opt_init_par(mod_nb_file,data3_file)
 
-dimension <- optimum_init_parameters$theta_n
-mu_0 <- optimum_init_parameters$mu_0
-Sigma_0 <- optimum_init_parameters$Sigma_0
-c <- optimum_init_parameters$c
-
-smctuning$stepsize <- 1 * dimension^{-1/4}
-smctuning$nleapfrog <- ceiling(1/smctuning$stepsize)
-
-initparticles <- t(rmnorm(smctuning$nparticles, 
-													mean = mu_0, 
-													sigma = c * Sigma_0))
-smcs <- qp3_fun(initparticles)
-
+# SMCS process
+smcs <- qp3_fun(optimum_init_parameters)
+# MCMC process
 mod3 <- mod_nb$sample(
 	data = data3,
 	parallel_chains = nchains,
@@ -594,62 +483,3 @@ waic13 <- sapply(1:n3, FUN = function(j){
 
 finaldf <- rbind(smcs12,smcs13,bridge12,bridge13,loo12,loo13,waic12,waic13)
 write.csv(t(finaldf), file = "finaldf.csv", row.names = FALSE)
-# sum(master_list$lmod1$lsmcs[[1]]$log_ratio_normconst)
-# sum(master_list$lmod1$lsmcs[[2]]$log_ratio_normconst)
-# sum(master_list$lmod2$lsmcs[[1]]$log_ratio_normconst)
-# sum(master_list$lmod2$lsmcs[[2]]$log_ratio_normconst)
-# sum(master_list$lmod3$lsmcs[[1]]$log_ratio_normconst)
-# sum(master_list$lmod3$lsmcs[[2]]$log_ratio_normconst)
-# 
-# master_list$lmod1$lbridge[[1]]$logml
-# master_list$lmod1$lbridge[[2]]$logml
-# master_list$lmod2$lbridge[[1]]$logml
-# master_list$lmod2$lbridge[[2]]$logml
-# master_list$lmod3$lbridge[[1]]$logml
-# master_list$lmod3$lbridge[[2]]$logml
-# 
-# master_list$lmod1$lloo[[1]]$estimates[1,]
-# master_list$lmod1$lloo[[2]]$estimates[1,]
-# master_list$lmod2$lloo[[1]]$estimates[1,]
-# master_list$lmod2$lloo[[2]]$estimates[1,]
-# master_list$lmod3$lloo[[1]]$estimates[1,]
-# master_list$lmod3$lloo[[2]]$estimates[1,]
-# 
-# master_list$lmod1$lwaic[[1]]$estimates[1,]
-# master_list$lmod1$lwaic[[2]]$estimates[1,]
-# master_list$lmod2$lwaic[[1]]$estimates[1,]
-# master_list$lmod2$lwaic[[2]]$estimates[1,]
-# master_list$lmod3$lwaic[[1]]$estimates[1,]
-# master_list$lmod3$lwaic[[2]]$estimates[1,]
-
-####################################################
-# Model 4 Negative Binomial not including x
-####################################################
-
-# X <- X0
-# 
-# data4 <- list(n = nrow(X),         # number of observations
-# 							p = ncol(X),         # number of coefficients
-# 							X = X,               # design matrix
-# 							y = O,               # observed number of cases
-# 							log_offset = log(E), # log(expected) num. cases
-# 							W = W)               # adjacency matrix
-# 
-# mod4 <- mod_nb$sample(
-# 	data = data4,
-# 	parallel_chains = nchains,
-# 	iter_sampling = niter,
-# 	show_messages = FALSE,
-# 	show_exceptions = FALSE
-# )
-# 
-# # Loo
-# loo_mod4 <- mod4$loo(moment_match = TRUE)
-# # Log Normalizing Constant
-# marlik_mod4 <- bridge_sampler(mod4)
-# # WAIC
-# log_lik_df <- mod4$draws("log_lik",format = "df") %>% 
-# 	as.data.frame() %>% 
-# 	select(-c(.chain,.iteration,.draw))
-# dim(log_lik_df)
-# waic_mod4 <- waic(as.matrix(log_lik_df))
